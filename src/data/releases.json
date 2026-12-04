@@ -1,5 +1,73 @@
 [
   {
+    "version": "v2.7.7",
+    "build": "2026.12.04.8-0330dbef",
+    "date": "December 4, 2026",
+    "time": "08:55 AM IST",
+    "title": "Automated Release & Live Synchronization Update",
+    "badge": "Latest Live 🚀",
+    "channel": "Production Release",
+    "whatsNew": [
+      {
+        "title": "Automated Version Engine (ऑटो-वर्ज़न इंक्रीमेंट)",
+        "description": "कोड में नए बदलाव होते ही सिस्टम स्वतः वर्ज़न को v2.7.7 पर अपडेट करता है।",
+        "icon": "🚀",
+        "tag": "Auto-Build"
+      },
+      {
+        "title": "Clean Minimal UI (क्लीन मेन स्क्रीन)",
+        "description": "मेन स्क्रीन को बिना किसी अनावश्‍यक बैज के क्लीन और फ़ास्ट रखा गया है।",
+        "icon": "✨",
+        "tag": "UI/UX"
+      },
+      {
+        "title": "Instant Live Updates (लाइव अपडेट चेकर)",
+        "description": "Specification में Check for Updates बटन से नए वर्ज़न तुरंत डिटेक्ट और रीलोड होते हैं।",
+        "icon": "🔄",
+        "tag": "Live"
+      }
+    ],
+    "changes": [
+      "Automated version increment to v2.7.7 on code build",
+      "Build timestamp updated to 08:55 AM IST on December 4, 2026",
+      "Content hash generated: 0330dbef"
+    ]
+  },
+  {
+    "version": "v2.7.6",
+    "build": "2026.12.04.7-9aea5be6",
+    "date": "December 4, 2026",
+    "time": "08:51 AM IST",
+    "title": "Automated Release & Live Synchronization Update",
+    "badge": "Latest Live 🚀",
+    "channel": "Production Release",
+    "whatsNew": [
+      {
+        "title": "Automated Version Engine (ऑटो-वर्ज़न इंक्रीमेंट)",
+        "description": "कोड में नए बदलाव होते ही सिस्टम स्वतः वर्ज़न को v2.7.6 पर अपडेट करता है।",
+        "icon": "🚀",
+        "tag": "Auto-Build"
+      },
+      {
+        "title": "Clean Minimal UI (क्लीन मेन स्क्रीन)",
+        "description": "मेन स्क्रीन को बिना किसी अनावश्‍यक बैज के क्लीन और फ़ास्ट रखा गया है।",
+        "icon": "✨",
+        "tag": "UI/UX"
+      },
+      {
+        "title": "Instant Live Updates (लाइव अपडेट चेकर)",
+        "description": "Specification में Check for Updates बटन से नए वर्ज़न तुरंत डिटेक्ट और रीलोड होते हैं।",
+        "icon": "🔄",
+        "tag": "Live"
+      }
+    ],
+    "changes": [
+      "Automated version increment to v2.7.6 on code build",
+      "Build timestamp updated to 08:51 AM IST on December 4, 2026",
+      "Content hash generated: 9aea5be6"
+    ]
+  },
+  {
     "version": "v2.7.5",
     "build": "2026.10.15.6-a58face0",
     "date": "October 15, 2026",

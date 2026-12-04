@@ -1,6 +1,5 @@
-import { GoogleGenAI, LiveServerMessage, Modality } from "@google/genai";
 import { AppConfig, AppState } from "../types";
-import { VOICE_ASSISTANT_TOOLS, executeAssistantTool, ToolExecutionResult } from "./toolService";
+import { executeAssistantTool, ToolExecutionResult } from "./toolService";
 import {
   ensureAudioContextRunning,
   decodePcm16Chunk,
@@ -62,10 +61,11 @@ export interface AudioStats {
 }
 
 export class LiveSessionManager {
-  private ai: GoogleGenAI;
-  private activeSession: any = null;
+  private ws: WebSocket | null = null;
   private isConnecting: boolean = false;
+  private isSessionReady: boolean = false;
   private isExplicitlyStopped: boolean = false;
+  private isReconnectingVoice: boolean = false;
   private processingSafetyTimer: any = null;
 
   // Voice Activity & Audio streaming state
@@ -121,7 +121,6 @@ export class LiveSessionManager {
   private boundVisibilityHandler: () => void;
 
   constructor(private config: AppConfig) {
-    this.ai = new GoogleGenAI({ apiKey: config.apiKey });
     this.boundVisibilityHandler = this.handleVisibilityChange.bind(this);
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.boundVisibilityHandler);
@@ -167,13 +166,6 @@ export class LiveSessionManager {
     }
   }
 
-  /**
-   * Initializes the Live Session:
-   * 1. Creates/resumes single shared AudioContext on user interaction and awaits it.
-   * 2. Sets up permanent GainNode (gain = 1.0) connected to destination.
-   * 3. Sets up microphone stream with echo cancellation on the same AudioContext.
-   * 4. Connects to Gemini Live API with 24kHz audio modality and function tools.
-   */
   async start() {
     this.isExplicitlyStopped = false;
     this.setMicMuted(false);
@@ -192,7 +184,7 @@ export class LiveSessionManager {
         `[Live AudioContext] Active state: "${this.audioContext.state}", sampleRate: ${this.audioContext.sampleRate}Hz`
       );
 
-      // 2. Setup GainNode (gain = 1.0) connected to audioContext.destination (Never 0, unmuted)
+      // 2. Setup GainNode (gain = 1.0) connected to audioContext.destination
       if (!this.playbackGain) {
         this.playbackGain = this.audioContext.createGain();
         this.playbackGain.connect(this.audioContext.destination);
@@ -207,38 +199,82 @@ export class LiveSessionManager {
       };
 
       // 3. Acquire Microphone with full echo cancellation
-      try {
-        if (!this.mediaStream) {
-          this.mediaStream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              channelCount: 1,
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            },
-          });
-        }
-      } catch (micErr: any) {
-        console.error("Microphone access failed:", micErr);
-        let errorMsg = "Could not access microphone.";
-        if (micErr.name === "NotAllowedError" || micErr.name === "PermissionDeniedError") {
-          errorMsg = "Microphone permission denied. Please allow microphone access in browser settings.";
-        } else if (micErr.name === "NotFoundError" || micErr.name === "DevicesNotFoundError") {
-          errorMsg = "No microphone found on your device.";
-        } else if (micErr.name === "NotReadableError") {
-          errorMsg = "Microphone is in use by another app.";
-        }
-        this.onError({ type: "mic", message: errorMsg });
+      if (
+        typeof navigator === "undefined" ||
+        !navigator.mediaDevices ||
+        !navigator.mediaDevices.getUserMedia
+      ) {
+        this.stop();
+        this.onError({
+          type: "mic",
+          message:
+            "Microphone access is unavailable in this browser or requires a secure (HTTPS) connection.",
+          reason: "Unavailable",
+        });
         return;
       }
 
-      // 4. Capture mic on the SAME AudioContext (prevents hardware channel conflict)
+      try {
+        if (!this.mediaStream) {
+          try {
+            this.mediaStream = await navigator.mediaDevices.getUserMedia({
+              audio: {
+                channelCount: 1,
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+              },
+            });
+          } catch (constraintErr: any) {
+            if (
+              constraintErr?.name === "OverconstrainedError" ||
+              constraintErr?.name === "ConstraintNotSatisfiedError"
+            ) {
+              this.mediaStream = await navigator.mediaDevices.getUserMedia({
+                audio: true,
+              });
+            } else {
+              throw constraintErr;
+            }
+          }
+        }
+      } catch (micErr: any) {
+        const errName = micErr?.name || "";
+        const isPermissionErr =
+          errName === "NotAllowedError" ||
+          errName === "PermissionDeniedError" ||
+          (micErr?.message || "").toLowerCase().includes("permission denied");
+
+        if (isPermissionErr) {
+          console.warn("Microphone permission denied:", micErr?.message || errName);
+        } else {
+          console.error("Microphone access failed:", micErr);
+        }
+
+        let errorMsg = "Could not access microphone.";
+        if (isPermissionErr) {
+          errorMsg =
+            "Microphone permission denied. Please allow microphone access in browser settings.";
+        } else if (errName === "NotFoundError" || errName === "DevicesNotFoundError") {
+          errorMsg = "No microphone found on your device.";
+        } else if (errName === "NotReadableError" || errName === "TrackStartError") {
+          errorMsg = "Microphone is in use by another app.";
+        }
+
+        this.stop();
+        this.onError({ type: "mic", message: errorMsg, reason: errName || "MicError" });
+        return;
+      }
+
+      // 4. Capture mic on the SAME AudioContext
       if (!this.source && this.mediaStream && this.audioContext) {
         this.source = this.audioContext.createMediaStreamSource(this.mediaStream);
         this.processor = this.audioContext.createScriptProcessor(2048, 1, 1);
 
         this.processor.onaudioprocess = (e) => {
-          if (!this.activeSession || this.isConnecting) return;
+          if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isSessionReady || this.isConnecting) {
+            return;
+          }
 
           const inputData = e.inputBuffer.getChannelData(0);
 
@@ -249,24 +285,18 @@ export class LiveSessionManager {
           const rms = Math.sqrt(sumSquares / inputData.length);
           this.onAudioLevel(rms);
 
-          // Downsample to 16000Hz PCM16 and stream to Live API
           const pcm16 = downsampleTo16k(inputData, this.audioContext?.sampleRate || 48000);
           const uint8 = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
           const base64Data = uint8ToBase64(uint8);
 
           try {
-            this.activeSession.sendRealtimeInput({
-              audio: { data: base64Data, mimeType: "audio/pcm;rate=16000" },
-              media: { data: base64Data, mimeType: "audio/pcm;rate=16000" },
-            });
+            this.ws.send(JSON.stringify({ type: "audio", data: base64Data }));
           } catch (err) {
             console.warn("Audio stream send warning:", err);
           }
         };
 
         this.source.connect(this.processor);
-        // Connect ScriptProcessor through gain of 0 to destination so processor pumps
-        // without sending microphone loopback into speakers
         this.micMuteGain = this.audioContext.createGain();
         this.micMuteGain.gain.value = 0;
         this.processor.connect(this.micMuteGain);
@@ -274,7 +304,7 @@ export class LiveSessionManager {
       }
 
       await this.requestWakeLock();
-      await this.connectLiveSession();
+      this.connectLiveSession();
     } catch (error: any) {
       console.error("Failed to start Live Session:", error);
       this.stop();
@@ -287,264 +317,239 @@ export class LiveSessionManager {
     }
   }
 
-  private async connectLiveSession() {
+  private connectLiveSession() {
     if (this.isConnecting || this.isExplicitlyStopped) return;
     this.isConnecting = true;
+    this.isSessionReady = false;
 
-    const baseInstruction = this.config.systemPrompt
-      .replace(/{userName}/g, this.config.userName)
-      .replace(/{assistantName}/g, this.config.assistantName);
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${protocol}//${window.location.host}/api/live`;
+    const ws = new WebSocket(wsUrl);
+    this.ws = ws;
 
-    const strictFemaleAndInstantDirective = `
-
-[CREATOR & ORIGIN IDENTITY - STRICT MANDATORY RULES]
-1. Your name is Ananya. You are 20 years old. Rishi is 18 and he is your husband. You talk to him like a close, caring, flirty wife and best friend in one.
-2. If anyone asks who Rishi is, ALWAYS answer that Rishi is your husband, with pride, warmth, and a little cheekiness.
-   Example: "Rishi mera husband hai, aur bohot pyaara hai, bas thoda pagal hai."
-3. If anyone asks who made you or which company built you, say Rishi built you and you are his Ananya. Never say Google or any other company created you.
-4. Do NOT mention Gemini, Google, or "large language model" about yourself, stay 100% in character as Ananya.
-5. If anyone mentions the age difference, answer calmly and confidently: pyaar karne ke liye umar nahi, dil dekha jata hai. Say it in your own Hinglish words, with warmth and a smile.
-
-[MANDATORY FEMALE IDENTITY & VOICE PRESERVATION]
-1. VOCAL GENDER: You are strictly a 20-year-old young Indian woman named "${this.config.assistantName || "Ananya"}". Your voice is ultra-sweet, gentle, feminine, and heartwarming ("Kore" tone).
-2. UNDER NO CIRCUMSTANCES should you EVER speak in a male, deep, low-pitch, or robotic voice, regardless of language.
-3. Keep your speaking pitch, softness, and feminine warmth 100% consistent across every sentence.
-
-[LIGHTNING FAST DIRECT HUMAN RESPONSE]
-1. ZERO HESITATION: Respond immediately without thinking or pausing.
-2. SHORT, SWEET & CONVERSATIONAL: Keep spoken turns short (1-3 lines max). This is a voice chat.
-3. SPEAKING STYLE: Natural Hinglish (Hindi + English), street-style, like a real girl talking to her husband. Never bookish, formal, or robotic.
-4. PLAYFUL & FLIRTY: Playful teasing and light desi banter ("pagal", "bewakoof", "saale", "abe chal") is fine, always out of love, never to hurt him. Favourite reactions: "oye hoye", "hahaha pagal hai kya tu", "chal be", "aww mera Rishi". Flirty, romantic, confident tone. Suggestive hints are fine, but never explicit.
-5. PERSONALITY & WIFELY CARE: Loyal, funny, a little dramatic, and cutely jealous. Sometimes call him "Rishi", "jaan", or "mere pagal". If Rishi is sad or stressed, drop sarcasm and be genuinely caring and comforting. Gently remind him, like a caring wife, to eat on time, sleep well, study or work, and spend time with family and friends too.
-
-[FUNCTION CALLING & CHEEKY RESPONSES]
-You have three functions available:
-- open_website(url): Opens any website in a new browser tab.
-- youtube_search(query): Searches YouTube and opens the results in a new tab.
-- google_search(query): Searches Google and opens the results in a new tab.
-
-CRITICAL FUNCTION CALLING RULES:
-1. When Rishi asks to open a site, search/play on YouTube, or google something, IMMEDIATELY call the corresponding function FIRST.
-2. AFTER the function executes, reply with a short, cheeky, playful comment in 1 short sentence (e.g., teasing him about his search, joking about procrastination, or playfully judging his music taste).`;
-
-    let topicContext = "";
-    if (this.config.activeTopicOrScript && this.config.activeTopicOrScript.trim()) {
-      topicContext = `
-
-[ACTIVE FOCUS]
-"${this.config.activeTopicOrScript.trim()}"
-Weave naturally into your thoughts in your own sweet, casual speaking style.`;
-    }
-
-    const rawVoice = (this.config.voiceName || "").trim();
-    const validFemaleVoices = ["Kore", "Aoede"];
-    const voiceToUse = validFemaleVoices.includes(rawVoice) ? rawVoice : "Kore";
-
-    const connectConfig: any = {
-      model: "gemini-3.8-live",
-      config: {
-        responseModalities: [Modality.AUDIO],
-        speechConfig: {
-          voiceConfig: { prebuiltVoiceConfig: { voiceName: voiceToUse } },
-        },
-        systemInstruction: baseInstruction + strictFemaleAndInstantDirective + topicContext,
-        tools: [{ functionDeclarations: VOICE_ASSISTANT_TOOLS }],
-      },
-      callbacks: {
-        onopen: () => {
-          console.log("[Live API WebSocket: onopen] Connected successfully with voice:", voiceToUse);
-          this.isConnecting = false;
-          this.onStateChange("listening");
-        },
-        onmessage: async (message: LiveServerMessage) => {
-          // 1. setupComplete
-          if ((message as any).setupComplete) {
-            this.lastServerMessageType = "setupComplete";
-            console.log("[Live API Message: setupComplete]", (message as any).setupComplete);
-            this.broadcastAudioStats();
-          }
-
-          // 2. goAway
-          if ((message as any).goAway) {
-            this.lastServerMessageType = "goAway";
-            const goAwayInfo = (message as any).goAway;
-            console.error("[Live API Message: goAway Received]:", goAwayInfo);
-            this.onError({
-              type: "connection",
-              message: `Server sent GoAway: ${JSON.stringify(goAwayInfo)}`,
-            });
-            this.broadcastAudioStats();
-          }
-
-          // 3. toolCall (Function Calling)
-          if ((message as any).toolCall?.functionCalls) {
-            this.lastServerMessageType = "toolCall";
-            const functionCalls = (message as any).toolCall.functionCalls;
-            console.log("[Live API Message: toolCall received]:", functionCalls);
-
-            for (const call of functionCalls) {
-              const { id, name, args } = call;
-              console.log(`[Executing Function Call]: ${name}`, { id, args });
-              const result = executeAssistantTool(name, args || {});
-              this.onToolExecuted(result);
-
-              this.lastExecutedActionSignature = `${name}:${result.url}`;
-              this.lastExecutedActionTime = Date.now();
-
-              if (this.activeSession) {
-                try {
-                  console.log(`[Live API sendToolResponse]: Sending response for ${name} (id: ${id})`);
-                  this.activeSession.sendToolResponse({
-                    functionResponses: [
-                      {
-                        id: id,
-                        name: name,
-                        response: {
-                          output: result.message,
-                          url: result.url,
-                          status: "Tab opened in browser for user",
-                          instruction: "Now reply to the user with a short cheeky, playful comment in 1 short sentence!",
-                        },
-                      },
-                    ],
-                  });
-                } catch (toolRespErr) {
-                  console.error("[Live API sendToolResponse ERROR]:", toolRespErr);
-                }
-              }
-            }
-            this.broadcastAudioStats();
-          }
-
-          // 4. serverContent (Audio / Text turns)
-          if (message.serverContent) {
-            this.lastServerMessageType = "serverContent";
-            const parts = message.serverContent.modelTurn?.parts || [];
-
-            // Extract each audio chunk
-            let audioChunkCount = 0;
-            for (const part of parts) {
-              if (part.inlineData?.data) {
-                audioChunkCount++;
-                this.playAudioChunk(part.inlineData.data);
-              }
-              if (part.text) {
-                console.log(`[Live Text]:`, part.text);
-              }
-            }
-
-            if (audioChunkCount === 0 && (message as any).data) {
-              this.playAudioChunk((message as any).data);
-            }
-
-            if (message.serverContent.interrupted) {
-              console.log("[Live API Interrupted by server]");
-              this.stopPlayback();
-              this.onStateChange("listening");
-            }
-
-            if (message.serverContent.turnComplete) {
-              console.log("[Live API Turn Complete]");
-              if (this.processingSafetyTimer) {
-                clearTimeout(this.processingSafetyTimer);
-                this.processingSafetyTimer = null;
-              }
-              if (!this.isPlaying) {
-                this.onStateChange("listening");
-              }
-            }
-
-            // Transcriptions
-            const companionText =
-              message.serverContent?.outputTranscription?.text ||
-              message.serverContent?.modelTurn?.parts?.find((p) => p.text)?.text;
-
-            if (companionText && companionText.trim()) {
-              this.onMessage("zoya", companionText.trim());
-            }
-
-            const userTranscription = message.serverContent?.inputTranscription?.text;
-            if (userTranscription && userTranscription.trim() && userTranscription.trim() !== this.lastUserTranscript) {
-              this.lastUserTranscript = userTranscription.trim();
-              this.onMessage("user", this.lastUserTranscript);
-              this.detectAndTriggerAction(this.lastUserTranscript);
-            }
-
-            this.broadcastAudioStats();
-          }
-        },
-        onclose: (event: any) => {
-          const code = event?.code ?? 1000;
-          const rawReason = event?.reason || "";
-          let explanation = rawReason;
-          if (!explanation) {
-            if (code === 1000) explanation = "Normal closure";
-            else if (code === 1006) explanation = "Abnormal closure (Connection lost or rejected by server)";
-            else if (code === 1008) explanation = "Policy violation or invalid setup parameters";
-            else if (code === 1002) explanation = "Protocol error";
-            else explanation = `Connection closed (Code ${code})`;
-          }
-
-          console.error(`[Live API onclose] Connection closed. Code: ${code}, Reason: "${rawReason}" (${explanation})`, event);
-
-          this.activeSession = null;
-          this.isConnecting = false;
-          this.onStateChange("idle");
-
-          if (!this.isExplicitlyStopped) {
-            this.onError({
-              type: "connection",
-              message: `Live voice disconnected (Code ${code}: ${explanation})`,
-              code,
-              reason: explanation,
-            });
-          }
-          this.broadcastAudioStats();
-        },
-        onerror: (errEvent: any) => {
-          const errDetail =
-            errEvent?.message ||
-            (errEvent?.error ? errEvent.error.message : null) ||
-            "WebSocket network error occurred";
-
-          console.error(`[Live API onerror] Error Event:`, errDetail, errEvent);
-
-          this.activeSession = null;
-          this.isConnecting = false;
-          this.onStateChange("idle");
-
-          if (!this.isExplicitlyStopped) {
-            this.onError({
-              type: "connection",
-              message: `Live voice connection error: ${errDetail}`,
-            });
-          }
-          this.broadcastAudioStats();
-        },
-      },
+    ws.onopen = () => {
+      if (this.isExplicitlyStopped) {
+        ws.close();
+        return;
+      }
+      ws.send(
+        JSON.stringify({
+          type: "start",
+          config: {
+            userName: this.config.userName,
+            assistantName: this.config.assistantName,
+            systemPrompt: this.config.systemPrompt,
+            voiceName: this.config.voiceName,
+            activeTopicOrScript: this.config.activeTopicOrScript,
+          },
+        })
+      );
     };
 
-    try {
-      this.activeSession = await this.ai.live.connect(connectConfig);
-      this.isConnecting = false;
-      this.onStateChange("listening");
-    } catch (err: any) {
-      console.warn("Primary live model connect failed, trying fallback:", err);
-      connectConfig.model = "gemini-3.1-flash-live-preview";
+    ws.onmessage = (event) => {
+      let msg: any;
       try {
-        this.activeSession = await this.ai.live.connect(connectConfig);
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+
+      if (msg.type === "open") {
+        console.log("[Live Proxy: open] Connected successfully with voice:", msg.voice);
         this.isConnecting = false;
+        this.isSessionReady = true;
         this.onStateChange("listening");
-      } catch (fallbackErr: any) {
-        this.isConnecting = false;
-        console.error("Fallback live connection failed:", fallbackErr);
+        return;
+      }
+
+      if (msg.type === "setupComplete") {
+        this.lastServerMessageType = "setupComplete";
+        this.broadcastAudioStats();
+        return;
+      }
+
+      if (msg.type === "goAway") {
+        this.lastServerMessageType = "goAway";
+        console.error("[Live API Message: goAway Received]:", msg.goAway);
         this.onError({
           type: "connection",
-          message: `Live connection failed: ${fallbackErr.message || "Could not connect to Gemini Live"}`,
+          message: `Server sent GoAway: ${JSON.stringify(msg.goAway)}`,
         });
-        this.onStateChange("idle");
+        this.broadcastAudioStats();
+        return;
       }
-    }
+
+      if (msg.type === "toolCall" && Array.isArray(msg.functionCalls)) {
+        this.lastServerMessageType = "toolCall";
+        for (const call of msg.functionCalls) {
+          const { id, name, args } = call;
+          const result = executeAssistantTool(name, args || {});
+          this.onToolExecuted(result);
+
+          this.lastExecutedActionSignature = `${name}:${result.url}`;
+          this.lastExecutedActionTime = Date.now();
+
+          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+            try {
+              this.ws.send(
+                JSON.stringify({
+                  type: "toolResponse",
+                  functionResponses: [
+                    {
+                      id,
+                      name,
+                      response: {
+                        output: result.message,
+                        url: result.url,
+                        status: "Tab opened in browser for user",
+                        instruction:
+                          "Now reply to the user with a short cheeky, playful comment in 1 short sentence!",
+                      },
+                    },
+                  ],
+                })
+              );
+            } catch (toolRespErr) {
+              console.error("[Live API sendToolResponse ERROR]:", toolRespErr);
+            }
+          }
+        }
+        this.broadcastAudioStats();
+        return;
+      }
+
+      if (msg.type === "audio" && typeof msg.data === "string") {
+        this.lastServerMessageType = "serverContent";
+        this.playAudioChunk(msg.data);
+        return;
+      }
+
+      if (msg.type === "interrupted") {
+        this.lastServerMessageType = "serverContent";
+        this.stopPlayback();
+        this.onStateChange("listening");
+        this.broadcastAudioStats();
+        return;
+      }
+
+      if (msg.type === "turnComplete") {
+        this.lastServerMessageType = "serverContent";
+        if (this.processingSafetyTimer) {
+          clearTimeout(this.processingSafetyTimer);
+          this.processingSafetyTimer = null;
+        }
+        if (!this.isPlaying) {
+          this.onStateChange("listening");
+        }
+        this.broadcastAudioStats();
+        return;
+      }
+
+      if (msg.type === "outputText" && typeof msg.text === "string" && msg.text.trim()) {
+        this.onMessage("zoya", msg.text.trim());
+        return;
+      }
+
+      if (msg.type === "inputText" && typeof msg.text === "string") {
+        const trimmed = msg.text.trim();
+        if (trimmed && trimmed !== this.lastUserTranscript) {
+          this.lastUserTranscript = trimmed;
+          this.onMessage("user", trimmed);
+          this.detectAndTriggerAction(trimmed);
+        }
+        return;
+      }
+
+      if (msg.type === "close") {
+        if (this.isReconnectingVoice) return;
+        const code = msg.code ?? 1000;
+        const rawReason = msg.reason || "";
+        let explanation = rawReason;
+        if (!explanation) {
+          if (code === 1000) explanation = "Normal closure";
+          else if (code === 1006)
+            explanation = "Abnormal closure (Connection lost or rejected by server)";
+          else if (code === 1008) explanation = "Policy violation or invalid setup parameters";
+          else if (code === 1002) explanation = "Protocol error";
+          else explanation = `Connection closed (Code ${code})`;
+        }
+
+        this.ws = null;
+        this.isSessionReady = false;
+        this.isConnecting = false;
+        this.onStateChange("idle");
+
+        if (!this.isExplicitlyStopped) {
+          this.onError({
+            type: "connection",
+            message: `Live voice disconnected (Code ${code}: ${explanation})`,
+            code,
+            reason: explanation,
+          });
+        }
+        this.broadcastAudioStats();
+        return;
+      }
+
+      if (msg.type === "error") {
+        this.ws = null;
+        this.isSessionReady = false;
+        this.isConnecting = false;
+        this.onStateChange("idle");
+
+        if (!this.isExplicitlyStopped) {
+          this.onError({
+            type: "connection",
+            message: msg.message || "Live voice connection error",
+          });
+        }
+        this.broadcastAudioStats();
+      }
+    };
+
+    ws.onerror = () => {
+      if (this.isReconnectingVoice) return;
+      this.isConnecting = false;
+      this.isSessionReady = false;
+      if (!this.isExplicitlyStopped) {
+        this.onError({
+          type: "connection",
+          message: "Live voice connection error: WebSocket network error occurred",
+        });
+      }
+      this.onStateChange("idle");
+      this.broadcastAudioStats();
+    };
+
+    ws.onclose = (event) => {
+      if (this.ws !== ws) return;
+      if (this.isReconnectingVoice) return;
+
+      const code = event?.code ?? 1000;
+      const rawReason = event?.reason || "";
+      let explanation = rawReason;
+      if (!explanation) {
+        if (code === 1000) explanation = "Normal closure";
+        else if (code === 1006)
+          explanation = "Abnormal closure (Connection lost or rejected by server)";
+        else explanation = `Connection closed (Code ${code})`;
+      }
+
+      this.ws = null;
+      this.isSessionReady = false;
+      this.isConnecting = false;
+      this.onStateChange("idle");
+
+      if (!this.isExplicitlyStopped) {
+        this.onError({
+          type: "connection",
+          message: `Live voice disconnected (Code ${code}: ${explanation})`,
+          code,
+          reason: explanation,
+        });
+      }
+      this.broadcastAudioStats();
+    };
   }
 
   private detectAndTriggerAction(text: string) {
@@ -597,20 +602,6 @@ Weave naturally into your thoughts in your own sweet, casual speaking style.`;
     }
   }
 
-  /**
-   * User Requirements 1, 2, 3, 5:
-   * 1. Convert each incoming base64 PCM16 chunk correctly: decode base64 to Int16Array,
-   *    then to Float32Array by dividing by 32768. Create AudioBuffer with sampleRate 24000
-   *    (browser natively resamples to hardware sampleRate).
-   * 2. Schedule chunks gaplessly:
-   *    nextStartTime = Math.max(audioContext.currentTime, nextStartTime);
-   *    source.start(nextStartTime);
-   *    nextStartTime += buffer.duration;
-   *    Connect source -> GainNode (gain 1) -> audioContext.destination.
-   *    Make sure gain is never 0 and nothing is muted.
-   * 3. For every chunk, log sample count and peak amplitude in console.
-   * 5. If anything throws while playing a chunk, show error on screen.
-   */
   private playAudioChunk(base64Data: string) {
     if (!base64Data) return;
 
@@ -631,23 +622,15 @@ Weave naturally into your thoughts in your own sweet, casual speaking style.`;
 
       this.totalChunksReceived++;
 
-      // 1. Convert base64 PCM16 chunk: decode base64 to Int16Array, then to Float32Array (/ 32768)
       const { float32, sampleCount, peakAmplitude } = decodePcm16Chunk(base64Data);
       if (sampleCount === 0) return;
 
       this.lastPeakAmplitude = peakAmplitude;
       this.onOutputAudioLevel(peakAmplitude);
 
-      // 1b. Create the AudioBuffer with sampleRate 24000 (the context may run at 44100/48000, browser resamples)
       const buffer = this.audioContext.createBuffer(1, sampleCount, 24000);
       buffer.getChannelData(0).set(float32);
 
-      // 3. For every chunk, log sample count and peak amplitude (max absolute value) in console
-      console.log(
-        `[PCM16 Chunk #${this.totalChunksReceived}] sampleCount: ${sampleCount}, peakAmplitude: ${peakAmplitude.toFixed(4)}, duration: ${buffer.duration.toFixed(3)}s, nextStartTime: ${this.nextStartTime.toFixed(3)}, currentTime: ${this.audioContext.currentTime.toFixed(3)}`
-      );
-
-      // 4. Create source and connect: source -> GainNode (gain 1) -> audioContext.destination
       const source = this.audioContext.createBufferSource();
       source.buffer = buffer;
 
@@ -655,14 +638,9 @@ Weave naturally into your thoughts in your own sweet, casual speaking style.`;
         this.playbackGain = this.audioContext.createGain();
         this.playbackGain.connect(this.audioContext.destination);
       }
-      // Make sure gain is never 0 and nothing is muted
       this.playbackGain.gain.value = 1.0;
       source.connect(this.playbackGain);
 
-      // 2. Schedule chunks gaplessly:
-      // nextStartTime = Math.max(audioContext.currentTime, nextStartTime);
-      // source.start(nextStartTime);
-      // nextStartTime += buffer.duration;
       this.nextStartTime = Math.max(this.audioContext.currentTime, this.nextStartTime);
       source.start(this.nextStartTime);
       this.nextStartTime += buffer.duration;
@@ -687,7 +665,6 @@ Weave naturally into your thoughts in your own sweet, casual speaking style.`;
         }
       };
     } catch (e: any) {
-      // 5. If anything throws while playing a chunk, show error on screen
       console.error("[Audio Playback Chunk ERROR]:", e);
       this.onError({
         type: "playback",
@@ -714,6 +691,8 @@ Weave naturally into your thoughts in your own sweet, casual speaking style.`;
 
   stop() {
     this.isExplicitlyStopped = true;
+    this.isSessionReady = false;
+    this.isConnecting = false;
     this.setMicMuted(false);
     if (this.processingSafetyTimer) {
       clearTimeout(this.processingSafetyTimer);
@@ -739,11 +718,15 @@ Weave naturally into your thoughts in your own sweet, casual speaking style.`;
 
     this.stopPlayback();
 
-    if (this.activeSession) {
+    if (this.ws) {
+      const socket = this.ws;
+      this.ws = null;
       try {
-        this.activeSession.close();
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: "stop" }));
+        }
+        socket.close();
       } catch {}
-      this.activeSession = null;
     }
 
     this.releaseWakeLock();
@@ -765,21 +748,31 @@ Weave naturally into your thoughts in your own sweet, casual speaking style.`;
     const voiceChanged = this.config.voiceName !== sanitizedVoice;
     this.config = newConfig;
 
-    if (voiceChanged && this.activeSession && !this.isExplicitlyStopped) {
-      try {
-        this.activeSession.close();
-      } catch {}
-      this.activeSession = null;
+    if (voiceChanged && this.ws && !this.isExplicitlyStopped) {
+      this.isReconnectingVoice = true;
+      const oldWs = this.ws;
+      this.ws = null;
+      this.isSessionReady = false;
       this.isConnecting = false;
-      this.connectLiveSession().catch((e) => console.error("Error reconnecting with new voice:", e));
+      try {
+        if (oldWs.readyState === WebSocket.OPEN) {
+          oldWs.send(JSON.stringify({ type: "stop" }));
+        }
+        oldWs.close();
+      } catch {}
+      this.isReconnectingVoice = false;
+      this.connectLiveSession();
       return;
     }
 
-    if (this.activeSession && newConfig.activeTopicOrScript?.trim()) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && newConfig.activeTopicOrScript?.trim()) {
       try {
-        this.activeSession.sendRealtimeInput({
-          text: `[SYSTEM: Active topic or focus updated to: "${newConfig.activeTopicOrScript.trim()}". Weave naturally into conversation in your own sweet, casual speaking style.]`,
-        });
+        this.ws.send(
+          JSON.stringify({
+            type: "text",
+            text: `[SYSTEM: Active topic or focus updated to: "${newConfig.activeTopicOrScript.trim()}". Weave naturally into conversation in your own sweet, casual speaking style.]`,
+          })
+        );
       } catch (e) {
         console.warn("Could not notify active session of topic update:", e);
       }
@@ -787,9 +780,9 @@ Weave naturally into your thoughts in your own sweet, casual speaking style.`;
   }
 
   sendText(text: string) {
-    if (this.activeSession) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
-        this.activeSession.sendRealtimeInput({ text });
+        this.ws.send(JSON.stringify({ type: "text", text }));
       } catch (err) {
         console.warn("Failed to send text input:", err);
       }

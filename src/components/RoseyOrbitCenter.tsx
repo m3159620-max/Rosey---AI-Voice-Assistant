@@ -131,8 +131,9 @@ export default function RoseyOrbitCenter({
     !assistantName ||
     assistantName.toLowerCase() === "xantrikx" ||
     assistantName.toLowerCase() === "rosey" ||
-    assistantName.toLowerCase() === "zoya"
-      ? "Ananya"
+    assistantName.toLowerCase() === "zoya" ||
+    assistantName.toLowerCase() === "ananya"
+      ? "Aaru"
       : assistantName.charAt(0).toUpperCase() + assistantName.slice(1);
 
   // Audio reactivity scale for pill glow

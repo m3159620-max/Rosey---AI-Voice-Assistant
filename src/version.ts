@@ -41,12 +41,12 @@ export interface VersionInfo {
 }
 
 export const APP_VERSION_INFO: VersionInfo = {
-  "version": "v2.7.5",
-  "buildNumber": "2026.10.15.6-a58face0",
-  "commitHash": "a58face0",
-  "buildTimestamp": "2026-10-15T07:51:54.981Z",
-  "lastUpdatedDate": "October 15, 2026",
-  "lastUpdatedTime": "01:21 PM IST",
+  "version": "v2.7.7",
+  "buildNumber": "2026.12.04.8-0330dbef",
+  "commitHash": "0330dbef",
+  "buildTimestamp": "2026-12-04T03:25:41.912Z",
+  "lastUpdatedDate": "December 4, 2026",
+  "lastUpdatedTime": "08:55 AM IST",
   "releaseTitle": "Automated Release & Live Synchronization Update",
   "badge": "Latest Live 🚀",
   "channel": "Production Release",
@@ -54,7 +54,7 @@ export const APP_VERSION_INFO: VersionInfo = {
   "whatsNew": [
     {
       "title": "Automated Version Engine (ऑटो-वर्ज़न इंक्रीमेंट)",
-      "description": "कोड में नए बदलाव होते ही सिस्टम स्वतः वर्ज़न को v2.7.5 पर अपडेट करता है।",
+      "description": "कोड में नए बदलाव होते ही सिस्टम स्वतः वर्ज़न को v2.7.7 पर अपडेट करता है।",
       "icon": "🚀",
       "tag": "Auto-Build"
     },
@@ -110,6 +110,30 @@ export const APP_VERSION_INFO: VersionInfo = {
     }
   ],
   "versionHistory": [
+    {
+      "version": "v2.7.7",
+      "build": "2026.12.04.8-0330dbef",
+      "date": "December 4, 2026",
+      "time": "08:55 AM IST",
+      "title": "Automated Release & Live Synchronization Update",
+      "changes": [
+        "Automated version increment to v2.7.7 on code build",
+        "Build timestamp updated to 08:55 AM IST on December 4, 2026",
+        "Content hash generated: 0330dbef"
+      ]
+    },
+    {
+      "version": "v2.7.6",
+      "build": "2026.12.04.7-9aea5be6",
+      "date": "December 4, 2026",
+      "time": "08:51 AM IST",
+      "title": "Automated Release & Live Synchronization Update",
+      "changes": [
+        "Automated version increment to v2.7.6 on code build",
+        "Build timestamp updated to 08:51 AM IST on December 4, 2026",
+        "Content hash generated: 9aea5be6"
+      ]
+    },
     {
       "version": "v2.7.5",
       "build": "2026.10.15.6-a58face0",

@@ -1,5 +1,3 @@
-import { FunctionDeclaration, Type } from "@google/genai";
-
 export interface ToolExecutionResult {
   success: boolean;
   toolName: string;
@@ -9,51 +7,6 @@ export interface ToolExecutionResult {
   message: string;
   popupBlocked?: boolean;
 }
-
-export const VOICE_ASSISTANT_TOOLS: FunctionDeclaration[] = [
-  {
-    name: "open_website",
-    description: "Opens any website in a new browser tab. Use when the user asks to open, visit, or browse any website or domain name (e.g. 'open github.com', 'open twitter', 'open reddit').",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        url: {
-          type: Type.STRING,
-          description: "The website URL or domain to open, e.g. 'https://github.com' or 'wikipedia.org' or 'reddit.com'.",
-        },
-      },
-      required: ["url"],
-    },
-  },
-  {
-    name: "youtube_search",
-    description: "Searches YouTube for videos, music, songs, tutorials or channels and opens the results page in a new browser tab. Use when the user asks to play something on YouTube, search YouTube, or watch a video (e.g. 'play Arijit Singh on YouTube', 'search lo-fi beats on YouTube').",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        query: {
-          type: Type.STRING,
-          description: "The search query or video title to search on YouTube, e.g. 'lofi beats' or 'Bollywood songs'.",
-        },
-      },
-      required: ["query"],
-    },
-  },
-  {
-    name: "google_search",
-    description: "Searches Google for any query, question, fact, recipe, or news and opens Google search results in a new browser tab. Use when the user asks to google something or search the web on Google (e.g. 'google weather in Mumbai', 'search how to code in python on google').",
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        query: {
-          type: Type.STRING,
-          description: "The query string to search on Google, e.g. 'best movies of 2026' or 'current weather'.",
-        },
-      },
-      required: ["query"],
-    },
-  },
-];
 
 const CHEEKY_WEBSITE_COMMENTS = [
   "Opening that up for you! Don't get too lost in the rabbit hole now.",
