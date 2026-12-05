@@ -80,30 +80,45 @@ const VOICE_ASSISTANT_TOOLS: FunctionDeclaration[] = [
   },
 ];
 
+function cleanEnvKey(raw?: string): string {
+  return (raw || "").trim().replace(/^["']+|["']+$/g, "").trim();
+}
+
+function isPlaceholderKey(key: string): boolean {
+  return !key || key === "MY_GEMINI_API_KEY" || /^YOUR_/i.test(key) || /^MY_/i.test(key);
+}
+
 function getServerApiKey(): string {
-  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  const geminiKey = cleanEnvKey(process.env.GEMINI_API_KEY);
+  const fallbackKey = cleanEnvKey(process.env.API_KEY);
+  const apiKey = !isPlaceholderKey(geminiKey) ? geminiKey : !isPlaceholderKey(fallbackKey) ? fallbackKey : "";
   if (!apiKey) {
-    throw new Error("GEMINI_API_KEY is not configured on the server.");
+    throw new Error(
+      "A valid GEMINI_API_KEY is not configured on the server. Please set GEMINI_API_KEY in AI Studio Secrets."
+    );
   }
   return apiKey;
 }
 
 let cachedAiKey = "";
 let cachedAi: GoogleGenAI | null = null;
-let cachedTtsAi: GoogleGenAI | null = null;
+let cachedV1BetaAi: GoogleGenAI | null = null;
 
 function getAiClient(): GoogleGenAI {
   const apiKey = getServerApiKey();
   if (!cachedAi || cachedAiKey !== apiKey) {
     cachedAiKey = apiKey;
+    const useVertex = process.env.GOOGLE_GENAI_USE_VERTEXAI === "true";
     cachedAi = new GoogleGenAI({
       apiKey,
+      ...(useVertex ? { vertexai: true } : {}),
       httpOptions: { headers: { "User-Agent": "aistudio-build" } },
     });
-    cachedTtsAi = new GoogleGenAI({
+    cachedV1BetaAi = new GoogleGenAI({
       apiKey,
+      ...(useVertex ? { vertexai: true } : {}),
       httpOptions: {
-        apiVersion: "v1beta",
+        ...(useVertex ? {} : { apiVersion: "v1beta" }),
         headers: { "User-Agent": "aistudio-build" },
       },
     });
@@ -111,9 +126,19 @@ function getAiClient(): GoogleGenAI {
   return cachedAi;
 }
 
-function getTtsClient(): GoogleGenAI {
+function formatGeminiError(rawMessage: string): string {
+  if (
+    rawMessage.includes("API key not valid") ||
+    rawMessage.includes("ACCESS_TOKEN_TYPE_UNSUPPORTED")
+  ) {
+    return "The server's GEMINI_API_KEY was rejected by the Gemini API. Update GEMINI_API_KEY in AI Studio Secrets with a valid Gemini API key (and if using API restrictions in Google Cloud Console, enable Generative Language API).";
+  }
+  return rawMessage;
+}
+
+function getV1BetaClient(): GoogleGenAI {
   getAiClient();
-  return cachedTtsAi!;
+  return cachedV1BetaAi!;
 }
 
 function sanitizeVoiceName(rawVoice?: string): "Kore" | "Aoede" {
@@ -147,12 +172,21 @@ function resolveToolUrl(name: string, args: Record<string, unknown>): string {
   return "https://www.google.com";
 }
 
+function sanitizeSystemPrompt(prompt: string): string {
+  return prompt
+    .replace(/\r\n/g, "\n")
+    .replace(/\\r\\n/g, "\n")
+    .replace(/\\n/g, "\n")
+    .replace(/[ \t]*\\[ \t]*\n/g, "\n")
+    .replace(/[ \t]*\\+[ \t]*/g, "\n");
+}
+
 function buildChatSystemInstruction(config: ClientConfigPayload): string {
   const userName = (config.userName || DEFAULT_USER_NAME).trim() || DEFAULT_USER_NAME;
   const assistantName =
     (config.assistantName || DEFAULT_ASSISTANT_NAME).trim() || DEFAULT_ASSISTANT_NAME;
 
-  const baseInstruction = (config.systemPrompt || "")
+  const baseInstruction = sanitizeSystemPrompt(config.systemPrompt || "")
     .replace(/{userName}/g, userName)
     .replace(/{assistantName}/g, assistantName);
 
@@ -201,7 +235,7 @@ function buildLiveSystemInstruction(config: ClientConfigPayload): string {
   const assistantName =
     (config.assistantName || DEFAULT_ASSISTANT_NAME).trim() || DEFAULT_ASSISTANT_NAME;
 
-  const baseInstruction = (config.systemPrompt || "")
+  const baseInstruction = sanitizeSystemPrompt(config.systemPrompt || "")
     .replace(/{userName}/g, userName)
     .replace(/{assistantName}/g, assistantName);
 
@@ -281,6 +315,10 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: "2mb" }));
 
+  app.get("/api/health", (_req, res) => {
+    res.json({ status: "ok" });
+  });
+
   app.post("/api/chat", async (req, res) => {
     try {
       const body = req.body || {};
@@ -336,7 +374,7 @@ async function startServer() {
     } catch (error: any) {
       console.error("[/api/chat Error]:", error);
       return res.status(500).json({
-        error: error?.message || "Failed to get response from Gemini.",
+        error: formatGeminiError(error?.message || "Failed to get response from Gemini."),
       });
     }
   });
@@ -350,7 +388,7 @@ async function startServer() {
       }
 
       const voiceToUse = sanitizeVoiceName(body.voiceName);
-      const ttsAi = getTtsClient();
+      const ttsAi = getV1BetaClient();
 
       const response = await ttsAi.models.generateContent({
         model: "gemini-3.8-flash-lite-tts",
@@ -371,7 +409,7 @@ async function startServer() {
     } catch (error: any) {
       console.error("[/api/tts Error]:", error);
       return res.status(500).json({
-        error: error?.message || "Failed to generate speech audio.",
+        error: formatGeminiError(error?.message || "Failed to generate speech audio."),
       });
     }
   });
@@ -413,9 +451,11 @@ async function startServer() {
 
     const startGeminiSession = async (configPayload: ClientConfigPayload) => {
       closeGeminiSession();
-      const ai = getAiClient();
+      const liveAi = getV1BetaClient();
       const voiceToUse = sanitizeVoiceName(configPayload.voiceName);
       const systemInstruction = buildLiveSystemInstruction(configPayload);
+      let hasSentOpen = false;
+      let suppressInitialDisconnect = true;
 
       const connectConfig: any = {
         model: "gemini-3.8-live",
@@ -429,8 +469,7 @@ async function startServer() {
         },
         callbacks: {
           onopen: () => {
-            console.log("[Server Live API: onopen] Connected with voice:", voiceToUse);
-            sendToClient({ type: "open", voice: voiceToUse });
+            console.log("[Server Live API: onopen] Socket opened with voice:", voiceToUse);
           },
           onmessage: (message: any) => {
             if (message.setupComplete) {
@@ -487,45 +526,60 @@ async function startServer() {
           },
           onclose: (event: any) => {
             activeSession = null;
+            if (suppressInitialDisconnect) return;
+            const rawReason = event?.reason || "";
             sendToClient({
               type: "close",
               code: event?.code ?? 1000,
-              reason: event?.reason || "",
+              reason: formatGeminiError(rawReason),
             });
           },
           onerror: (errEvent: any) => {
+            activeSession = null;
+            if (suppressInitialDisconnect) return;
             const errDetail =
               errEvent?.message ||
               (errEvent?.error ? errEvent.error.message : null) ||
               "WebSocket network error occurred";
-            activeSession = null;
-            sendToClient({ type: "error", message: errDetail });
+            sendToClient({ type: "error", message: formatGeminiError(errDetail) });
           },
         },
       };
 
       try {
-        activeSession = await ai.live.connect(connectConfig);
+        activeSession = await liveAi.live.connect(connectConfig);
+        suppressInitialDisconnect = false;
         if (isClientClosed) {
           closeGeminiSession();
           return;
         }
-        sendToClient({ type: "open", voice: voiceToUse });
+        if (!hasSentOpen) {
+          hasSentOpen = true;
+          sendToClient({ type: "open", voice: voiceToUse });
+        }
       } catch (err: any) {
         console.warn("Primary live model connect failed, trying fallback:", err?.message || err);
         connectConfig.model = "gemini-3.1-flash-live-preview";
+        suppressInitialDisconnect = true;
         try {
-          activeSession = await ai.live.connect(connectConfig);
+          activeSession = await liveAi.live.connect(connectConfig);
+          suppressInitialDisconnect = false;
           if (isClientClosed) {
             closeGeminiSession();
             return;
           }
-          sendToClient({ type: "open", voice: voiceToUse });
+          if (!hasSentOpen) {
+            hasSentOpen = true;
+            sendToClient({ type: "open", voice: voiceToUse });
+          }
         } catch (fallbackErr: any) {
+          suppressInitialDisconnect = false;
           activeSession = null;
           sendToClient({
             type: "error",
-            message: `Live connection failed: ${fallbackErr?.message || "Could not connect to Gemini Live"}`,
+            message: formatGeminiError(
+              `Live connection failed: ${fallbackErr?.message || "Could not connect to Gemini Live"}`
+            ),
           });
         }
       }
